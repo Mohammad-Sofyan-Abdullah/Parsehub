@@ -600,6 +600,7 @@ export default function Home() {
         ) : (
           <ProjectsList
             projects={projects}
+            onProjectStatusChanged={fetchProjects}
             onRunProject={async (token: string) => {
               const project = projects.find((p) => p.token === token);
               if (project) {

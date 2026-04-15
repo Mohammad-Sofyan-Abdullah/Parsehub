@@ -17,6 +17,7 @@ import {
   AlertCircle,
   X,
   ExternalLink,
+  Trash2,
 } from "lucide-react";
 import SchedulerModal from "./SchedulerModal";
 import ColumnStatisticsModal from "./ColumnStatisticsModal";
@@ -40,11 +41,13 @@ interface Project {
 interface ProjectsListProps {
   projects: Project[];
   onRunProject: (token: string) => Promise<void>;
+  onProjectStatusChanged?: () => Promise<void> | void;
 }
 
 export default function ProjectsList({
   projects,
   onRunProject,
+  onProjectStatusChanged,
 }: ProjectsListProps) {
   const router = useRouter();
   const [groupedByBrand, setGroupedByBrand] = useState<Map<string, Project[]>>(
@@ -155,10 +158,10 @@ export default function ProjectsList({
     setShowCSVModal(true);
   };
 
-  const handleCancelRun = async (token: string) => {
-    setLoading(token);
+  const handleCancelRun = async (projectToken: string) => {
+    setLoading(projectToken);
     try {
-      const response = await fetch(`/api/runs/${token}/cancel`, {
+      const response = await fetch(`/api/projects/${projectToken}/stop`, {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
@@ -166,25 +169,56 @@ export default function ProjectsList({
         },
       });
 
-      if (!response.status || response.status >= 400) {
-        const errorData = response.data;
+      if (!response.ok) {
+        const errorData = await response.json().catch(() => ({}));
         throw new Error(
-          errorData.message || `Failed to cancel run: ${response.statusText}`,
+          errorData.error || `Failed to stop project: ${response.statusText}`,
         );
       }
 
-      const data = response.data;
-      console.log("Run cancelled successfully:", data);
-
-      // Trigger a refresh of projects to update status
-      if (onRunProject) {
-        // Force a refresh by calling the parent's refresh mechanism
-        window.dispatchEvent(new CustomEvent("projectStatusUpdated"));
-      }
+      const data = await response.json();
+      console.log("Project run stopped successfully:", data);
+      await onProjectStatusChanged?.();
     } catch (error) {
-      console.error("Error cancelling run:", error);
+      console.error("Error stopping project run:", error);
       alert(
-        `Failed to cancel run: ${error instanceof Error ? error.message : "Unknown error"}`,
+        `Failed to stop project run: ${error instanceof Error ? error.message : "Unknown error"}`,
+      );
+    } finally {
+      setLoading(null);
+    }
+  };
+
+  const handleDeleteProject = async (projectToken: string, projectName: string) => {
+    const confirmed = window.confirm(
+      `Delete "${projectName}" from both this site and ParseHub?\n\nThis action cannot be undone.`,
+    );
+    if (!confirmed) return;
+
+    setLoading(projectToken);
+    try {
+      const response = await fetch(`/api/projects/${projectToken}/delete`, {
+        method: "DELETE",
+        headers: {
+          "Content-Type": "application/json",
+          ...getApiHeaders(),
+        },
+      });
+
+      if (!response.ok) {
+        const errorData = await response.json().catch(() => ({}));
+        throw new Error(
+          errorData.error || `Failed to delete project: ${response.statusText}`,
+        );
+      }
+
+      const data = await response.json();
+      console.log("Project deleted successfully:", data);
+      await onProjectStatusChanged?.();
+    } catch (error) {
+      console.error("Error deleting project:", error);
+      alert(
+        `Failed to delete project: ${error instanceof Error ? error.message : "Unknown error"}`,
       );
     } finally {
       setLoading(null);
@@ -486,6 +520,24 @@ export default function ProjectsList({
                               title="View CSV"
                             >
                               <FileJson size={14} />
+                            </button>
+                            <button
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                handleDeleteProject(
+                                  project.token,
+                                  project.name || project.token,
+                                );
+                              }}
+                              disabled={loading === project.token}
+                              className="inline-flex items-center gap-1.5 px-3 py-2 bg-rose-700 hover:bg-rose-800 disabled:bg-slate-700 disabled:cursor-not-allowed text-white text-sm font-semibold rounded-lg transition-all duration-200 shadow-md hover:shadow-rose-500/25 disabled:shadow-none"
+                              title="Delete Project (Site + ParseHub)"
+                            >
+                              {loading === project.token ? (
+                                <Loader2 size={14} className="animate-spin" />
+                              ) : (
+                                <Trash2 size={14} />
+                              )}
                             </button>
                             {project.last_run?.status === "running" && (
                               <button

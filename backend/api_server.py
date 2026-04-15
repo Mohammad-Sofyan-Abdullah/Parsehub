@@ -1492,6 +1492,193 @@ def run_project(token: str):
         return jsonify({'error': str(e), 'success': False}), 500
 
 
+@app.route('/api/projects/<token>/stop', methods=['POST'])
+def stop_project(token: str):
+    """
+    Stop the latest active run for a project (by project token).
+    This allows the web UI to stop a running project without opening ParseHub.
+    """
+    if not validate_api_key(request):
+        return jsonify({'error': 'Unauthorized'}), 401
+
+    try:
+        api_key = os.getenv('PARSEHUB_API_KEY')
+        if not api_key:
+            logger.error('[API] Missing PARSEHUB_API_KEY for project stop')
+            return jsonify({'error': 'Missing API key configuration'}), 500
+
+        cursor = g.db.cursor()
+        cursor.execute('SELECT id FROM projects WHERE token = %s LIMIT 1', (token,))
+        project_row = cursor.fetchone()
+        if not project_row:
+            return jsonify({'error': f'Project {token} not found'}), 404
+
+        project_id = project_row['id'] if isinstance(project_row, dict) else project_row[0]
+
+        # Prefer an active run from DB; if none exists, fall back to the latest run token.
+        cursor.execute(
+            '''
+            SELECT run_token, status
+            FROM runs
+            WHERE project_id = %s
+              AND run_token IS NOT NULL
+              AND status IN ('running', 'queued')
+            ORDER BY created_at DESC
+            LIMIT 1
+            ''',
+            (project_id,)
+        )
+        run_row = cursor.fetchone()
+
+        if not run_row:
+            cursor.execute(
+                '''
+                SELECT run_token, status
+                FROM runs
+                WHERE project_id = %s
+                  AND run_token IS NOT NULL
+                ORDER BY created_at DESC
+                LIMIT 1
+                ''',
+                (project_id,)
+            )
+            run_row = cursor.fetchone()
+
+        if not run_row:
+            return jsonify({'error': f'No runs found for project {token}'}), 404
+
+        run_token = run_row['run_token'] if isinstance(run_row, dict) else run_row[0]
+        last_status = run_row['status'] if isinstance(run_row, dict) else run_row[1]
+
+        cancel_url = f'https://www.parsehub.com/api/v2/runs/{run_token}/cancel'
+        response = requests.post(cancel_url, data={'api_key': api_key}, timeout=10)
+
+        if response.status_code != 200:
+            logger.error(
+                f'[API] ParseHub cancel failed for project {token} (run {run_token}): '
+                f'{response.status_code} - {response.text}'
+            )
+            return jsonify({
+                'error': 'Failed to stop project run',
+                'project_token': token,
+                'run_token': run_token,
+                'details': response.text
+            }), response.status_code
+
+        try:
+            cursor.execute(
+                'UPDATE runs SET status = %s, updated_at = CURRENT_TIMESTAMP WHERE run_token = %s',
+                ('cancelled', run_token)
+            )
+        except Exception as db_exc:
+            logger.warning(f'[API] Could not update local run status for {run_token}: {db_exc}')
+
+        return jsonify({
+            'success': True,
+            'message': f'Project {token} stopped successfully',
+            'project_token': token,
+            'run_token': run_token,
+            'previous_status': last_status,
+            'status': 'cancelled'
+        }), 200
+
+    except requests.exceptions.Timeout:
+        logger.error(f'[API] Timeout while stopping project {token}')
+        return jsonify({'error': 'Request timeout'}), 504
+    except requests.exceptions.RequestException as e:
+        logger.error(f'[API] Network error stopping project {token}: {e}')
+        return jsonify({'error': 'Network error', 'details': str(e)}), 500
+    except Exception as e:
+        logger.error(f'[API] Error stopping project {token}: {e}')
+        return jsonify({'error': str(e)}), 500
+
+
+@app.route('/api/projects/<token>/delete', methods=['DELETE', 'POST'])
+def delete_project(token: str):
+    """
+    Delete a project from ParseHub and remove related local records.
+    Supports DELETE (preferred) and POST (compat).
+    """
+    if not validate_api_key(request):
+        return jsonify({'error': 'Unauthorized'}), 401
+
+    try:
+        api_key = os.getenv('PARSEHUB_API_KEY')
+        if not api_key:
+            logger.error('[API] Missing PARSEHUB_API_KEY for project delete')
+            return jsonify({'error': 'Missing API key configuration'}), 500
+
+        parsehub_url = f'https://www.parsehub.com/api/v2/projects/{token}'
+
+        # Preferred ParseHub operation
+        response = requests.delete(
+            parsehub_url,
+            params={'api_key': api_key},
+            timeout=15
+        )
+
+        # Compatibility fallback if upstream expects /delete form endpoint
+        if response.status_code not in (200, 202, 204, 404):
+            fallback_url = f'https://www.parsehub.com/api/v2/projects/{token}/delete'
+            fallback = requests.post(
+                fallback_url,
+                data={'api_key': api_key},
+                timeout=15
+            )
+            if fallback.status_code in (200, 202, 204, 404):
+                response = fallback
+
+        if response.status_code not in (200, 202, 204, 404):
+            logger.error(
+                f'[API] ParseHub project delete failed for {token}: '
+                f'{response.status_code} - {response.text}'
+            )
+            return jsonify({
+                'error': 'Failed to delete project from ParseHub',
+                'project_token': token,
+                'details': response.text
+            }), response.status_code
+
+        # Best-effort cleanup in local DB
+        deleted_local = {
+            'projects': 0,
+            'runs': 0,
+            'metadata': 0,
+        }
+        try:
+            cursor = g.db.cursor()
+            cursor.execute('SELECT id FROM projects WHERE token = %s LIMIT 1', (token,))
+            row = cursor.fetchone()
+            if row:
+                project_id = row['id'] if isinstance(row, dict) else row[0]
+                cursor.execute('DELETE FROM runs WHERE project_id = %s', (project_id,))
+                deleted_local['runs'] = cursor.rowcount if cursor.rowcount and cursor.rowcount > 0 else 0
+                cursor.execute('DELETE FROM metadata WHERE project_id = %s', (project_id,))
+                deleted_local['metadata'] = cursor.rowcount if cursor.rowcount and cursor.rowcount > 0 else 0
+                cursor.execute('DELETE FROM projects WHERE id = %s', (project_id,))
+                deleted_local['projects'] = cursor.rowcount if cursor.rowcount and cursor.rowcount > 0 else 0
+        except Exception as db_exc:
+            logger.warning(f'[API] Local cleanup failed for project {token}: {db_exc}')
+
+        return jsonify({
+            'success': True,
+            'message': f'Project {token} deleted from ParseHub',
+            'project_token': token,
+            'parsehub_status_code': response.status_code,
+            'deleted_local': deleted_local
+        }), 200
+
+    except requests.exceptions.Timeout:
+        logger.error(f'[API] Timeout while deleting project {token}')
+        return jsonify({'error': 'Request timeout'}), 504
+    except requests.exceptions.RequestException as e:
+        logger.error(f'[API] Network error deleting project {token}: {e}')
+        return jsonify({'error': 'Network error', 'details': str(e)}), 500
+    except Exception as e:
+        logger.error(f'[API] Error deleting project {token}: {e}')
+        return jsonify({'error': str(e)}), 500
+
+
 @app.route('/api/projects/<token>/analytics', methods=['GET'])
 def get_project_analytics(token: str):
     """
